@@ -22,6 +22,16 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
+select_gpg() {
+    if command_exists gpg2; then
+        GPG_PROGRAM=gpg2
+    elif command_exists gpg; then
+        GPG_PROGRAM=gpg
+    else
+        return 1
+    fi
+}
+
 # Function to install packages
 install_package() {
     local package=$1
@@ -52,7 +62,9 @@ install_package() {
 install_gnupg2() {
     print_status "Installing gnupg2..."
     
-    if command_exists apt-get; then
+    if command_exists pkg; then
+        pkg install -y gnupg
+    elif command_exists apt-get; then
         sudo apt-get update && sudo apt-get install -y gnupg2
     elif command_exists yum; then
         sudo yum install -y gnupg2
@@ -96,34 +108,23 @@ install_xxd() {
     fi
 }
 
-# Function to extract key ID from GPG public key file
+# Read the primary fingerprint without importing or parsing localized messages.
 extract_key_id() {
     local key_file="$1"
     
     if [ ! -f "$key_file" ]; then
-        print_error "Key file not found: $key_file"
+        print_error "Key file not found: $key_file" >&2
         return 1
     fi
-    # Try to extract key ID using gpg2
-    local key_id
-    key_id=$(gpg2 --with-colons --import-options show-only --import "$key_file" 2>/dev/null | \
-             grep "^pub:" | head -1 | cut -d: -f5)
-    
-    if [ -z "$key_id" ]; then
-        # Alternative method: try to import temporarily and get key ID
-        key_id=$(gpg2 --import "$key_file" 2>&1 | grep "key" | grep -o "[A-F0-9]\{16\}" | head -1)
-        
-        if [ -z "$key_id" ]; then
-            # Another alternative: look for key pattern in the file
-            key_id=$(grep -o "KEY-[A-F0-9]\{16\}" "$key_file" | head -1 | cut -d- -f2)
-        fi
-    fi
+    local key_id key_info
+    key_info=$("$GPG_PROGRAM" --batch --with-colons --import-options show-only --import "$key_file") || return 1
+    key_id=$(printf '%s\n' "$key_info" | awk -F: '$1 == "fpr" {print $10; exit}')
     
     if [ -n "$key_id" ]; then
         echo "$key_id"
         return 0
     else
-        print_error "Could not extract key ID from $key_file"
+        print_error "Could not extract key ID from $key_file" >&2
         return 1
     fi
 }
@@ -275,10 +276,10 @@ check_prerequisites() {
         fi
     fi
     
-    # Check and install gpg2 if needed
-    if ! command_exists gpg2; then
-        print_warning "GPG2 is not installed. Installing gnupg2..."
-        if ! install_gnupg2; then
+    # Use either GnuPG executable name before attempting installation.
+    if ! select_gpg; then
+        print_warning "GPG is not installed. Installing GnuPG..."
+        if ! install_gnupg2 || ! select_gpg; then
             print_error "Failed to install gnupg2. Please install gnupg2 manually."
             exit 1
         fi
@@ -374,16 +375,22 @@ configure_git() {
 }
 
 # Clone and import GPGkeys
-setup_gpg() {
+setup_gpg() (
     print_status "Setting up GPG keys..."
+
+    if ! select_gpg; then
+        print_error "GPG is not installed"
+        return 1
+    fi
     
     # Hardcoded GPG repo details
     gpg_repo_url="https://github.com/ihsanulrahman/gpg-keys.git"
     clone_dir="gpg-keys"
     
     # Clone the repository
-    print_status "Cloning GPG keys repository..."
-    if git clone "$gpg_repo_url" "$clone_dir"; then
+    if [ -d "$clone_dir" ]; then
+        print_status "Using existing key directory: $clone_dir"
+    elif git clone "$gpg_repo_url" "$clone_dir"; then
         print_success "GPG keys repository cloned successfully"
     else
         print_error "Failed to clone GPG keys repository"
@@ -396,106 +403,62 @@ setup_gpg() {
         return 1
     }
     
-    # Import GPG keys - specifically look for private.asc and public.asc
     print_status "Looking for key files..."
-    
-    # Check for specific key files
-    if [ ! -f "private*.asc" ] && [ ! -f "public*.asc" ]; then
-        print_error "Neither private nor public keys found in the repository"
-        echo "Available files:"
-        ls -la
-        cd ..
-        return 1
-    fi
-    
-    imported_keys=()
-    key_id=""
-    
-    # Import private key first
-    if [ -f "private*.asc" ]; then
-        print_status "Importing private key from private.asc..."
-        if gpg2 --import "private*.asc"; then
-            imported_keys+=("private.asc")
-            print_success "Private key imported successfully"
-        else
-            print_error "Failed to import private key"
-            cd ..
+
+    # Expand patterns before quoting each filename; nullglob drops absent matches.
+    shopt -s nullglob
+    local key_files=(private*.asc public*.asc)
+    local key_file key_id="" candidate secret_info
+    local imported_ids=()
+    for key_file in "${key_files[@]}"; do
+        [ -f "$key_file" ] || continue
+        print_status "Importing key from $key_file..."
+        if ! "$GPG_PROGRAM" --import "$key_file"; then
+            print_error "Failed to import $key_file"
             return 1
         fi
-    else
-        print_warning "private.asc not found, skipping private key import"
-    fi
-    
-    # Import public key
-    if [ -f "public*.asc" ]; then
-        print_status "Importing public key from public.asc..."
-        if gpg2 --import "public*.asc"; then
-            imported_keys+=("public.asc")
-            print_success "Public key imported successfully"
-            
-            # Extract key ID from public key
-            print_status "Extracting key ID from public.asc..."
-            extracted_key_id=$(extract_key_id "public*.asc")
-            if [ -n "$extracted_key_id" ]; then
-                key_id="$extracted_key_id"
-                print_success "Extracted key ID: $key_id"
-            fi
-        else
-            print_warning "Failed to import public key (may already exist)"
+        if ! candidate=$(extract_key_id "$key_file"); then
+            print_error "Could not identify the key in $key_file"
+            return 1
         fi
-    else
-        print_warning "public.asc not found, skipping public key import"
-    fi
-    
-    if [ ${#imported_keys[@]} -eq 0 ]; then
-        print_error "No GPG keys were successfully imported"
-        cd ..
+        imported_ids+=("$candidate")
+    done
+
+    if [ ${#imported_ids[@]} -eq 0 ]; then
+        print_error "No private*.asc or public*.asc key files found in $clone_dir"
         return 1
     fi
-    
-    # If we couldn't extract key ID from public.asc, try to get it from keyring
+
+    # Choose a key from these files, never an unrelated key already in the keyring.
+    for candidate in "${imported_ids[@]}"; do
+        secret_info=$("$GPG_PROGRAM" --with-colons --list-secret-keys "$candidate" 2>/dev/null) || continue
+        if printf '%s\n' "$secret_info" | awk -F: '$1 == "sec" {found=1} END {exit !found}'; then
+            key_id="$candidate"
+            break
+        fi
+    done
     if [ -z "$key_id" ]; then
-        print_status "Getting GPG key ID from keyring..."
-        key_id=$(gpg2 --list-secret-keys --keyid-format LONG 2>/dev/null | grep sec | tail -1 | awk '{print $2}' | cut -d'/' -f2)
-        
-        if [ -z "$key_id" ]; then
-            print_error "Could not determine GPG key ID"
-            cd ..
-            return 1
-        fi
-    fi
-    
-    print_success "Using GPG key ID: $key_id"
-    
-    # Verify private key is imported and usable
-    print_status "Verifying private key import..."
-    if gpg2 --list-secret-keys "$key_id" >/dev/null 2>&1; then
-        print_success "Private key successfully imported and available"
-    else
-        print_error "Private key not found or not usable"
-        cd ..
+        print_error "No private key available for the imported keys; signing requires a private key"
         return 1
     fi
+    print_success "Using GPG key fingerprint: $key_id"
     
-    # Configure Git to use the GPG key with gpg2
+    # Configure Git to use the selected GPG executable and imported key.
     print_status "Configuring Git to use GPG key..."
-    git config --global user.signingkey "$key_id"
-    git config --global commit.gpgsign true
-    git config --global tag.gpgsign true
-    git config --global gpg.program gpg2
+    git config --global user.signingkey "$key_id" &&
+        git config --global commit.gpgsign true &&
+        git config --global tag.gpgsign true &&
+        git config --global gpg.program "$GPG_PROGRAM" || return 1
     
     print_success "GPG setup completed"
-    
-    # Go back to original directory
-    cd ..
-}
+)
 
 # Test GPG signing
 test_gpg_signing() {
     print_status "Testing GPG configuration..."
     
     # Test if GPG key is properly set up with private key
-    if echo "test" | gpg2 --clearsign > /dev/null 2>&1; then
+    if echo "test" | "$GPG_PROGRAM" --local-user "$(git config --global user.signingkey)" --clearsign > /dev/null; then
         print_success "GPG signing test passed - private key is working"
     else
         print_warning "GPG signing test failed - you may need to set up GPG agent or enter passphrase"
@@ -528,12 +491,12 @@ verify_key_import() {
     print_status "Verifying key import..."
     
     echo "Public keys:"
-    gpg2 --list-keys "$key_id" 2>/dev/null
+    "$GPG_PROGRAM" --list-keys "$key_id" 2>/dev/null
     
     echo "Private keys:"
-    gpg2 --list-secret-keys "$key_id" 2>/dev/null
+    "$GPG_PROGRAM" --list-secret-keys "$key_id" 2>/dev/null
     
-    if gpg2 --list-secret-keys "$key_id" >/dev/null 2>&1; then
+    if "$GPG_PROGRAM" --list-secret-keys "$key_id" >/dev/null 2>&1; then
         print_success "Private key is properly imported"
     else
         print_error "Private key is missing - signing will not work"
@@ -550,12 +513,12 @@ trust_gpg_key() {
     
     if [ -n "$key_id" ]; then
         print_status "Setting ultimate trust for key $key_id..."
-        echo -e "5\ny\n" | gpg2 --command-fd 0 --edit-key "$key_id" trust 2>/dev/null
+        echo -e "5\ny\n" | "$GPG_PROGRAM" --command-fd 0 --edit-key "$key_id" trust 2>/dev/null
         if [ $? -eq 0 ]; then
             print_success "Key $key_id set to ultimate trust level"
         else
             print_warning "Could not set trust level automatically. You may need to do it manually."
-            echo "To set trust manually run: gpg2 --edit-key $key_id"
+            echo "To set trust manually run: $GPG_PROGRAM --edit-key $key_id"
             echo "Then enter: trust -> 5 -> y -> quit"
         fi
     fi
@@ -568,13 +531,16 @@ main() {
     echo "=================================================="
     echo ""
     
-    check_prerequisites
+    check_prerequisites || return 1
     echo ""
     
     configure_git
     echo ""
     
-    setup_gpg
+    if ! setup_gpg; then
+        print_error "GPG setup failed"
+        return 1
+    fi
     echo ""
     
     # Trust the key if we have one
@@ -598,7 +564,7 @@ main() {
     # Display next steps
     print_status "Next steps:"
     echo "1. Add your GPG public key to GitHub/GitLab:"
-    echo "   gpg2 --armor --export $(git config --global user.signingkey)"
+    echo "   $GPG_PROGRAM --armor --export $(git config --global user.signingkey)"
     echo "2. Test with a signed commit:"
     echo "   git init /tmp/test-repo && cd /tmp/test-repo"
     echo "   git commit --allow-empty -S -m 'Test signed commit'"
@@ -610,4 +576,6 @@ main() {
 }
 
 # Run the main function
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
